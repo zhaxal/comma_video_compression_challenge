@@ -83,7 +83,9 @@ def stage_gt_cache(work_dir: Path, device, batch=32):
         return
     out.mkdir(parents=True, exist_ok=True)
     net = load_nets(device)
-    ds = AVVideoDataset(["0.mkv"], data_dir=ROOT / "videos", batch_size=batch, device=device)
+    # repo's AVVideoDataset asserts non-cuda; decode on CPU, infer on GPU
+    ds = AVVideoDataset(["0.mkv"], data_dir=ROOT / "videos", batch_size=batch,
+                        device=torch.device("cpu"))
     poses, segs, margins = [], [], []
     with torch.inference_mode():
         for _, _, b in ds:  # (B,2,874,1164,3) uint8
