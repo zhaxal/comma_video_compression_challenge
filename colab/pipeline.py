@@ -163,11 +163,10 @@ def inflate_batch(frames_u8, device, unsharp=UNSHARP_DEFAULT, gain=None, bias=No
     """
     x = frames_u8.float().to(device).permute(0, 3, 1, 2)  # device later
     if shifts is not None:
-        # group frames by identical shift (usually few distinct values)
-        out = torch.empty_like(x)
-        for (dx, dy), idxs in _group_shifts(shifts):
-            out[idxs] = apply_shift(x[idxs], int(dx), int(dy))
-        x = out
+        sh = np.asarray(shifts, dtype=np.float32)
+        dx = torch.as_tensor(sh[:, 0], device=device, dtype=x.dtype)
+        dy = torch.as_tensor(sh[:, 1], device=device, dtype=x.dtype)
+        x = _subpixel_shift(x, dx, dy)
     if gain is not None:
         g = torch.as_tensor(gain, device=device, dtype=x.dtype).view(-1, 3, 1, 1)
         b = torch.as_tensor(bias, device=device, dtype=x.dtype).view(-1, 3, 1, 1)
@@ -252,15 +251,28 @@ def load_sidechannel(npz_path=None):
     if npz_path is None:
         return None
     d = np.load(npz_path)
-    return {
-        "gain": d["gain_q"].astype(np.float32) / 512.0,
-        "bias": d["bias_q"].astype(np.float32),
-        "shifts": d["shifts"].astype(np.int64),
-    }
+    if "dx_q" in d.files:
+        # 3 B/frame: dx,dy int8 at 1/8 px; luma bias int8 at 1/4 unit
+        dx = d["dx_q"].astype(np.float32) / 8.0
+        dy = d["dy_q"].astype(np.float32) / 8.0
+        bias = np.repeat((d["b_q"].astype(np.float32) / 4.0)[:, None], 3, axis=1)
+        out = {"gain": np.ones_like(bias), "bias": bias,
+               "shifts": np.stack([dx, dy], 1).astype(np.float32)}
+    else:
+        out = {
+            "gain": d["gain_q"].astype(np.float32) / 512.0,
+            "bias": d["bias_q"].astype(np.float32),
+            "shifts": d["shifts"].astype(np.float32),
+        }
+    if "unsharp" in d.files:
+        out["unsharp"] = float(d["unsharp"])
+    return out
 
 
 def score_mkv(net, gt, mkv, device, unsharp=UNSHARP_DEFAULT, side=None, orig_bytes=None):
     t0 = time.time()
+    if side is not None and "unsharp" in side:
+        unsharp = side["unsharp"]
     pairs = iter_pair_batches_from_mkv(mkv, device, unsharp=unsharp, side=side)
     pose_mse, seg_dist = score_pairs(net, gt, pairs, device)
     size = Path(mkv).stat().st_size
@@ -394,6 +406,168 @@ def _pose_forward(net, frames_u8_nhwc_device_float, idx_pairs, gt_pose, device):
     return (pose - gt).pow(2).mean()
 
 
+def _subpixel_shift(x, dx, dy, pad=8):
+    """x: (N,C,H,W) float; per-frame sub-pixel shift (dx,dy) in stored px,
+    matching apply_shift's convention: out[x] = in[x + dx], out[y] = in[y + dy].
+
+    Implemented as replicate-pad + grid_sample(zeros) + crop so it runs on
+    MPS too (which lacks grid_sample's border padding mode).
+    """
+    n, c, h, w = x.shape
+    if not (dx.requires_grad or dy.requires_grad) and \
+            float(dx.detach().abs().max()) < 1e-6 and float(dy.detach().abs().max()) < 1e-6:
+        return x
+    xp = F.pad(x, (pad, pad, pad, pad), mode="replicate")
+    hp, wp = h + 2 * pad, w + 2 * pad
+    ys = torch.linspace(-1, 1, hp, device=x.device, dtype=x.dtype)
+    xs = torch.linspace(-1, 1, wp, device=x.device, dtype=x.dtype)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    base = torch.stack([gx, gy], dim=-1).unsqueeze(0)  # (1,hp,wp,2)
+    off = torch.stack([dx * (2.0 / max(wp - 1, 1)), dy * (2.0 / max(hp - 1, 1))], -1)
+    grid = base + off.view(n, 1, 1, 2)
+    out = F.grid_sample(xp, grid, mode="bilinear", padding_mode="zeros",
+                        align_corners=True)
+    return out[..., pad:pad + h, pad:pad + w]
+
+
+def _pose_batch(net, x_nchw, idx_pairs, gt_pose, device, unsharp=UNSHARP_DEFAULT):
+    """Per-pair PoseNet MSE for 2B stored-res frames already transformed.
+
+    Mirrors the real inflate path: bicubic upscale to camera_size followed by
+    the same binomial unsharp, so parameters tuned here transfer to scoring.
+    """
+    b = len(idx_pairs)
+    x = F.interpolate(x_nchw, size=(TARGET_H, TARGET_W), mode="bicubic",
+                      align_corners=False)
+    if unsharp:
+        blurred = F.conv2d(F.pad(x, (4, 4, 4, 4), mode="reflect"),
+                           _unsharp_kernel(device, x.dtype), groups=3)
+        x = x + unsharp * (x - blurred)
+    x = x.clamp(0, 255)  # inflate_batch clamps uint8 output; match it
+    x = x + (x.round() - x).detach()  # straight-through uint8 rounding
+    x = x.view(b, 2, 3, TARGET_H, TARGET_W)
+    pose = net.posenet(_pose_preprocess_grad(x))["pose"][..., :6]
+    gt = torch.as_tensor(gt_pose[idx_pairs], device=device)
+    return (pose - gt).pow(2)
+
+
+def optimize_side_subpixel(net, frames_np, gt_pose, device, epochs=24, batch_pairs=8,
+                           lr_shift=0.04, lr_bias=0.2, lim=8.0, bias_lim=24.0,
+                           init=None, log_every=4, unsharp=UNSHARP_DEFAULT):
+    """Fit per-frame (dx,dy,bias) by backprop through the frozen PoseNet.
+
+    PoseNet emits 6 numbers per pair; two frames x (dx,dy,bias) = 6 free
+    parameters, exactly enough to fit the target pose vector. A luma bias is the
+    only photometric term so SegNet stays unharmed (no per-channel gain).
+    """
+    n = len(frames_np)
+
+    def leaf(v):
+        return torch.tensor(np.asarray(v, dtype=np.float32), device=device,
+                            requires_grad=True)
+
+    dx = leaf(init["dx"]) if init else leaf(np.zeros(n))
+    dy = leaf(init["dy"]) if init else leaf(np.zeros(n))
+    b = leaf(init["b"]) if init else leaf(np.zeros(n))
+    opt = torch.optim.Adam([
+        {"params": [dx], "lr": lr_shift},
+        {"params": [dy], "lr": lr_shift},
+        {"params": [b], "lr": lr_bias},
+    ])
+    frames_t = torch.from_numpy(frames_np)
+    pairs = np.arange(n // 2)
+    base_lrs = [g["lr"] for g in opt.param_groups]
+    for ep in range(epochs):
+        frac = ep / max(epochs - 1, 1)
+        lr_mul = 1.0 if frac < 0.55 else (0.3 if frac < 0.85 else 0.1)
+        for g, bl in zip(opt.param_groups, base_lrs):
+            g["lr"] = bl * lr_mul
+        tot, cnt = 0.0, 0
+        for s in range(0, len(pairs), batch_pairs):
+            pidx = pairs[s:s + batch_pairs]
+            ids = np.stack([pidx * 2, pidx * 2 + 1], 1).reshape(-1)
+            x = frames_t[ids].float().to(device).permute(0, 3, 1, 2)
+            x = _subpixel_shift(x, dx[ids], dy[ids])
+            x = x + b[ids].view(-1, 1, 1, 1)
+            loss = _pose_batch(net, x, pidx, gt_pose, device, unsharp=unsharp).mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            with torch.no_grad():
+                dx.clamp_(-lim, lim)
+                dy.clamp_(-lim, lim)
+                b.clamp_(-bias_lim, bias_lim)
+            tot += loss.item() * len(pidx)
+            cnt += len(pidx)
+        if log_every and (ep % log_every == 0 or ep == epochs - 1):
+            print(f"  subpixel epoch {ep}: pose_mse={tot / cnt:.6f}", flush=True)
+    return dx.detach().cpu().numpy(), dy.detach().cpu().numpy(), b.detach().cpu().numpy()
+
+
+def polish_side_int(net, frames_np, gt_pose, device, dx, dy, b, radius=1,
+                    bias_delta=2.0, rounds=2, batch_pairs=8, unsharp=UNSHARP_DEFAULT):
+    """Greedy integer coordinate descent around the rounded sub-pixel solution,
+    evaluated on the stored-res pair pose loss (fast, inference mode)."""
+    n = len(frames_np)
+    shifts = np.stack([np.round(dx), np.round(dy)], 1).astype(np.int64)
+    biases = np.round(np.asarray(b)).astype(np.float32)
+    frames_t = torch.from_numpy(frames_np)
+    pairs = np.arange(n // 2)
+    deltas = [(ddx, ddy) for ddy in range(-radius, radius + 1)
+              for ddx in range(-radius, radius + 1)]
+
+    def build(ids):
+        base = frames_t[ids].float().to(device).permute(0, 3, 1, 2)
+        out = torch.empty_like(base)
+        for (sdx, sdy), ixs in _group_shifts(shifts[ids]):
+            out[ixs] = apply_shift(base[ixs], int(sdx), int(sdy))
+        return out + torch.as_tensor(biases[ids], device=device).view(-1, 1, 1, 1)
+
+    with torch.inference_mode():
+        for rnd in range(rounds):
+            for s in range(0, len(pairs), batch_pairs):
+                pidx = pairs[s:s + batch_pairs]
+                ids = np.stack([pidx * 2, pidx * 2 + 1], 1).reshape(-1)
+                shifted = build(ids)
+                # --- integer shift refinement (delta relative to current)
+                for slot in range(2):
+                    rows = torch.arange(slot, len(ids), 2)
+                    fidx = pidx * 2 + slot
+                    best_m = np.full(len(pidx), np.inf, dtype=np.float32)
+                    best_d = np.zeros((len(pidx), 2), dtype=np.int64)
+                    for (ddx, ddy) in deltas:
+                        xc = shifted.clone()
+                        xc[rows] = apply_shift(shifted[rows], ddx, ddy)
+                        m = _pose_batch(net, xc, pidx, gt_pose, device, unsharp=unsharp).mean(1).cpu().numpy()
+                        upd = m < best_m
+                        best_m[upd] = m[upd]
+                        best_d[upd] = (ddx, ddy)
+                    shifts[fidx] += best_d
+                    # apply the per-frame winning delta onto `shifted`
+                    xc = shifted.clone()
+                    for (ddx, ddy), ixs in _group_shifts(best_d):
+                        xc[rows[ixs]] = apply_shift(shifted[rows[ixs]], int(ddx), int(ddy))
+                    shifted = xc
+                # --- luma bias refinement
+                for slot in range(2):
+                    rows = torch.arange(slot, len(ids), 2)
+                    fidx = pidx * 2 + slot
+                    best_m = np.full(len(pidx), np.inf, dtype=np.float32)
+                    best_db = np.zeros(len(pidx), dtype=np.float32)
+                    for db in (-bias_delta, 0.0, bias_delta):
+                        xc = shifted.clone()
+                        xc[rows] = xc[rows] + db
+                        m = _pose_batch(net, xc, pidx, gt_pose, device, unsharp=unsharp).mean(1).cpu().numpy()
+                        upd = m < best_m
+                        best_m[upd] = m[upd]
+                        best_db[upd] = db
+                    biases[fidx] += best_db
+                    shifted[rows] = shifted[rows] + torch.as_tensor(
+                        best_db, device=device, dtype=shifted.dtype).view(-1, 1, 1, 1)
+            print(f"  polish round {rnd} done", flush=True)
+    return shifts[:, 0].astype(np.float32), shifts[:, 1].astype(np.float32), biases
+
+
 def optimize_affine(net, frames_np, gt_pose, device, epochs=3, batch_pairs=16,
                     init_gain=None, init_bias=None, fixed_shifts=None):
     n = len(frames_np)
@@ -485,27 +659,64 @@ def search_shifts(net, frames_np, gt_pose, device, gain, bias, lim=1, batch_pair
     return shifts
 
 
-def stage_sidechannel(work_dir: Path, device, mkv_path, tag, epochs=3, do_shifts=True):
+def stage_sidechannel(work_dir: Path, device, mkv_path, tag, epochs=24, do_shifts=True,
+                      method="subpixel", polish=False,
+                      unsharp_grid=(0.0, 0.18, 0.27, 0.36)):
     net = load_nets(device)
     gt = load_gt(work_dir)
     gt_pose = gt["pose"]
     frames_np = _frames_array(mkv_path)
+    n = len(frames_np)
     print(f"decoded {frames_np.shape} frames from {mkv_path}")
-    gain, bias = optimize_affine(net, frames_np, gt_pose, device, epochs=epochs)
-    shifts = np.zeros((len(frames_np), 2), dtype=np.int64)
-    if do_shifts:
-        shifts = search_shifts(net, frames_np, gt_pose, device, gain, bias)
-        gain, bias = optimize_affine(net, frames_np, gt_pose, device, epochs=1,
-                                     init_gain=gain, init_bias=bias, fixed_shifts=shifts)
-    gain_q = np.round(gain * 512).astype(np.int16)
-    bias_q = np.round(bias).astype(np.int16)
+    if method == "gain":
+        gain, bias = optimize_affine(net, frames_np, gt_pose, device, epochs=max(epochs, 3))
+        if do_shifts:
+            shifts = search_shifts(net, frames_np, gt_pose, device, gain, bias)
+        else:
+            shifts = np.zeros((n, 2), np.int64)
+        dx = shifts[:, 0].astype(np.float32)
+        dy = shifts[:, 1].astype(np.float32)
+        b = np.zeros(n, np.float32)
+
+        def save_npz(us):
+            np.savez_compressed(out_npz, gain_q=np.round(gain * 512).astype(np.int16),
+                                bias_q=np.round(bias).astype(np.int16),
+                                shifts=shifts.astype(np.int8), unsharp=np.float32(us))
+    else:
+        dx, dy, b = optimize_side_subpixel(net, frames_np, gt_pose, device, epochs=epochs)
+        if polish:
+            dx, dy, b = polish_side_int(net, frames_np, gt_pose, device, dx, dy, b)
+        # 3 B/frame: int8 dx,dy at 1/8 px and int8 luma bias at 1/4 unit
+        dx_q = np.clip(np.round(np.asarray(dx) * 8.0), -127, 127).astype(np.int8)
+        dy_q = np.clip(np.round(np.asarray(dy) * 8.0), -127, 127).astype(np.int8)
+        b_q = np.clip(np.round(np.asarray(b) * 4.0), -127, 127).astype(np.int8)
+
+        def save_npz(us):
+            np.savez_compressed(out_npz, dx_q=dx_q, dy_q=dy_q, b_q=b_q,
+                                unsharp=np.float32(us))
+
     out_npz = work_dir / "candidates" / f"{tag}.sidechannel.npz"
-    np.savez_compressed(out_npz, gain_q=gain_q, bias_q=bias_q, shifts=shifts.astype(np.int8))
-    side = load_sidechannel(out_npz)
-    side["_path"] = str(out_npz)
-    rec = {"stage": "sidechannel", "tag": tag, "mkv": str(mkv_path), "sidechannel": str(out_npz)}
-    rec.update(score_mkv(net, gt, mkv_path, device, side=side))
-    log_result(work_dir, rec)
+    best = None
+    for us in unsharp_grid:
+        save_npz(us)
+        side = load_sidechannel(out_npz)
+        side["_path"] = str(out_npz)
+        rec = {"stage": "sidechannel_try", "tag": tag, "mkv": str(mkv_path),
+               "unsharp": us, "method": method}
+        rec.update(score_mkv(net, gt, mkv_path, device, side=side))
+        log_result(work_dir, rec)
+        print(f"  unsharp {us:.2f}: score {rec['score']:.4f} "
+              f"(pose {rec['pose_mse']:.5f} seg {rec['seg_dist']:.5f} "
+              f"rate {rec['rate']:.5f})", flush=True)
+        if best is None or rec["score"] < best[0]["score"]:
+            best = (rec, us)
+    rec, us = best
+    save_npz(us)
+    rec2 = {"stage": "sidechannel", "tag": tag, "mkv": str(mkv_path),
+            "sidechannel": str(out_npz), "unsharp": us, "method": method}
+    rec2.update({k: rec[k] for k in ("pose_mse", "seg_dist", "size_bytes", "rate", "score")})
+    log_result(work_dir, rec2)
+    print(f"  best sidechannel: score {rec2['score']:.4f} unsharp {us:.2f}", flush=True)
     return out_npz
 
 
@@ -580,8 +791,9 @@ def stage_roi(work_dir: Path, device, base_tag, w, h, crf, preset, grain, thr=2.
 
 # ---------------------------------------------------------------- package
 INFLATE_PY = '''#!/usr/bin/env python
-"""Inflate: decode stored AV1 -> shift -> affine sidechannel -> bicubic upscale
--> binomial unsharp -> raw uint8 RGB at 1164x874. Must match colab/pipeline.py."""
+"""Inflate: decode stored AV1 -> sub-pixel shift -> luma bias -> bicubic
+upscale -> binomial unsharp -> raw uint8 RGB at 1164x874. Must match
+colab/pipeline.py._subpixel_shift / inflate_batch exactly."""
 import sys
 import numpy as np
 import torch
@@ -598,12 +810,23 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else
                       ("mps" if torch.backends.mps.is_available() else "cpu"))
 
 
-def apply_shift(x, dx, dy):
-    if dx == 0 and dy == 0:
+def subpixel_shift(x, dx, dy, pad=8):
+    """out[x] = in[x + dx] (bilinear), replicate-padded so borders match."""
+    if float(dx.abs().max()) < 1e-6 and float(dy.abs().max()) < 1e-6:
         return x
-    h, w = x.shape[-2:]
-    xp = F.pad(x, (abs(dx), abs(dx), abs(dy), abs(dy)), mode="replicate")
-    return xp[..., abs(dy) + dy:abs(dy) + dy + h, abs(dx) + dx:abs(dx) + dx + w]
+    n, c, h, w = x.shape
+    xp = F.pad(x, (pad, pad, pad, pad), mode="replicate")
+    hp, wp = h + 2 * pad, w + 2 * pad
+    ys = torch.linspace(-1, 1, hp, device=x.device, dtype=x.dtype)
+    xs = torch.linspace(-1, 1, wp, device=x.device, dtype=x.dtype)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    base = torch.stack([gx, gy], dim=-1).unsqueeze(0)
+    off = torch.stack([dx * (2.0 / max(wp - 1, 1)),
+                       dy * (2.0 / max(hp - 1, 1))], -1)
+    grid = base + off.view(n, 1, 1, 2)
+    out = F.grid_sample(xp, grid, mode="bilinear", padding_mode="zeros",
+                        align_corners=True)
+    return out[..., pad:pad + h, pad:pad + w]
 
 
 def inflate_one(src, dst, side):
@@ -612,22 +835,22 @@ def inflate_one(src, dst, side):
     stream = container.streams.video[0]
     count = 0
     buf = []
+    strength = float(side["unsharp"]) if side is not None and "unsharp" in side else UNSHARP
 
     def flush(buf, start):
         x = torch.stack(buf).float().to(DEVICE).permute(0, 3, 1, 2)
         if side is not None:
-            sh = side["shifts"][start:start + len(buf)]
-            out = torch.empty_like(x)
-            for i, (dx, dy) in enumerate(sh):
-                out[i] = apply_shift(x[i:i + 1], int(dx), int(dy))[0]
-            x = out
+            sh = np.asarray(side["shifts"][start:start + len(buf)], dtype=np.float32)
+            dx = torch.as_tensor(sh[:, 0], device=DEVICE, dtype=x.dtype)
+            dy = torch.as_tensor(sh[:, 1], device=DEVICE, dtype=x.dtype)
+            x = subpixel_shift(x, dx, dy)
             g = torch.as_tensor(side["gain"][start:start + len(buf)], device=DEVICE).view(-1, 3, 1, 1)
             b = torch.as_tensor(side["bias"][start:start + len(buf)], device=DEVICE).view(-1, 3, 1, 1)
             x = x * g + b
         x = F.interpolate(x, size=(TARGET_H, TARGET_W), mode="bicubic", align_corners=False)
         blurred = F.conv2d(F.pad(x, (4, 4, 4, 4), mode="reflect"),
                            KERNEL.to(DEVICE, x.dtype).contiguous(), groups=3)
-        x = x + UNSHARP * (x - blurred)
+        x = x + strength * (x - blurred)
         return x.clamp(0, 255).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
 
     with open(dst, "wb") as fout:
@@ -648,9 +871,18 @@ if __name__ == "__main__":
     side = None
     if len(sys.argv) > 3:
         d = np.load(sys.argv[3])
-        side = {"gain": d["gain_q"].astype(np.float32) / 512.0,
-                "bias": d["bias_q"].astype(np.float32),
-                "shifts": d["shifts"].astype(np.int64)}
+        if "dx_q" in d.files:
+            dx = d["dx_q"].astype(np.float32) / 8.0
+            dy = d["dy_q"].astype(np.float32) / 8.0
+            bias = np.repeat((d["b_q"].astype(np.float32) / 4.0)[:, None], 3, axis=1)
+            side = {"gain": np.ones_like(bias), "bias": bias,
+                    "shifts": np.stack([dx, dy], 1).astype(np.float32)}
+        else:
+            side = {"gain": d["gain_q"].astype(np.float32) / 512.0,
+                    "bias": d["bias_q"].astype(np.float32),
+                    "shifts": d["shifts"].astype(np.float32)}
+        if "unsharp" in d.files:
+            side["unsharp"] = float(d["unsharp"])
     print(f"wrote {inflate_one(src, dst, side)} frames")
 '''
 
@@ -701,9 +933,9 @@ def stage_package(work_dir: Path, name: str, mkv_path: Path, side_npz: Path = No
         rec["score_with_zip_size"] = 100 * rec.get("seg_dist", 0) + math.sqrt(10 * rec.get("pose_mse", 0)) + 25 * rec["rate"]
     # README + compress.sh (facts; author writes the final PR text themselves)
     lines = [f"# {name}", "",
-             "AV1 (libsvtav1) base stream at reduced resolution + per-frame PoseNet",
-             "side-channel (int16 gain/bias per channel + int8 integer shift per frame),",
-             "optimized through the frozen PoseNet at compression time and applied in inflate.",
+             "AV1 (libsvtav1) base stream at reduced resolution plus a per-frame PoseNet",
+             "side channel (3 bytes/frame: int8 dx,dy at 1/8 px + int8 luma bias at 1/4 unit)",
+             "backprop through the frozen PoseNet at compression time and applied in inflate.",
              ""]
     if extra_rec:
         lines += [f"- pose_mse: {extra_rec.get('pose_mse')}",
@@ -740,7 +972,9 @@ def main():
     ap.add_argument("--tag", default=None)
     ap.add_argument("--name", default="zhax_av1_sidechannel")
     ap.add_argument("--sidechannel", type=Path, default=None)
-    ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--epochs", type=int, default=24)
+    ap.add_argument("--method", choices=["subpixel", "gain"], default="subpixel")
+    ap.add_argument("--polish", action="store_true")
     ap.add_argument("--no-shifts", action="store_true")
     ap.add_argument("--crf", type=int, default=31)
     ap.add_argument("--preset", type=int, default=1)
@@ -764,7 +998,8 @@ def main():
             best = best_candidate(args.work_dir)
             mkv, tag = Path(best["mkv"]), best["tag"]
         stage_sidechannel(args.work_dir, device, mkv, tag or mkv.stem,
-                          epochs=args.epochs, do_shifts=not args.no_shifts)
+                          epochs=args.epochs, do_shifts=not args.no_shifts,
+                          method=args.method, polish=args.polish)
     elif args.stage == "roi":
         stage_roi(args.work_dir, device, base_tag=args.tag or "base",
                   w=args.width, h=args.height, crf=args.crf, preset=args.preset,
