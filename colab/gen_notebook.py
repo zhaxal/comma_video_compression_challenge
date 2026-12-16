@@ -28,15 +28,16 @@ What runs, in order:
 4. **roi + sidechannel** (~15 min) — SegNet-ROI re-encode, then side-channel again.
 5. **package + official evaluate (CPU)** (~10 min) — assemble `submissions/zhax_av1_sidechannel/` and verify with the repo's own `evaluate.sh`.
 
-All artifacts (candidates, side-channels, `results.jsonl`, reports) are saved to Google Drive folder
-**`MyDrive/comma_challenge_work`** so they survive VM teardown. Each stage is resumable: re-running a cell
+All artifacts (candidates, side-channels, `results.jsonl`, reports) are saved under `WORK_DIR`
+(Google Drive `MyDrive/comma_challenge_work` if the mount succeeds, else local `/content/comma_work` —
+download from the Files panel before the VM is reclaimed). Each stage is resumable: re-running a cell
 skips finished work where possible.
 """),
     md("## 1. Clone repo (fork branch `colab-work`) + LFS assets (video + judge models)"),
-    code("""!git clone --depth 1 --branch colab-work https://github.com/zhaxal/comma_video_compression_challenge.git /content/comma_challenge || true
-!apt-get update -qq && apt-get install -y -qq git-lfs >/dev/null 2>&1
+    code("""!apt-get update -qq && apt-get install -y -qq git-lfs >/dev/null 2>&1
+!git clone --depth 1 --branch colab-work https://github.com/zhaxal/comma_video_compression_challenge.git /content/comma_challenge || true
 %cd /content/comma_challenge
-!git lfs install -q && git lfs pull
+!git lfs install && git lfs pull
 !ls -lh videos/0.mkv models/
 """),
     md("## 2. Python deps + ffmpeg with libsvtav1 (falls back to a static build)"),
@@ -56,11 +57,16 @@ if "libsvtav1" not in r.stdout:
     r = subprocess.run(["/content/comma_challenge/work_out/ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True)
 print("libsvtav1 available:", "libsvtav1" in r.stdout)
 """),
-    md("## 3. Work directory on Google Drive (persists across sessions)"),
-    code("""from google.colab import drive
-drive.mount("/content/drive")
-import os
-WORK_DIR = "/content/drive/MyDrive/comma_challenge_work"
+    md("## 3. Work directory — Google Drive if mount succeeds, else local VM disk"),
+    code("""import os
+WORK_DIR = "/content/comma_work"
+try:
+    from google.colab import drive
+    drive.mount("/content/drive")
+    WORK_DIR = "/content/drive/MyDrive/comma_challenge_work"
+    print("Drive mounted")
+except Exception as e:
+    print("Drive mount failed, using local work dir:", e)
 os.makedirs(WORK_DIR + "/candidates", exist_ok=True)
 print("work dir:", WORK_DIR)
 """),
@@ -108,7 +114,7 @@ print(open("submissions/zhax_av1_sidechannel/report.txt").read())
 """),
     md("""## 9. Collect results
 
-Copy from Drive folder **`MyDrive/comma_challenge_work`** (and the repo dir):
+Copy from `WORK_DIR` (Drive `MyDrive/comma_challenge_work`, or local `/content/comma_work` via the Files panel) and the repo dir:
 - `results.jsonl` — every candidate's pose/seg/rate/score
 - `submissions/zhax_av1_sidechannel/report.txt` — official evaluator output
 - `submissions/zhax_av1_sidechannel/archive.zip` — the actual submission archive (upload/host for the PR link)
