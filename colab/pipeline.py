@@ -44,6 +44,7 @@ from frame_utils import AVVideoDataset, yuv420_to_rgb, camera_size  # noqa: E402
 from modules import DistortionNet, segnet_sd_path, posenet_sd_path  # noqa: E402
 
 TARGET_W, TARGET_H = camera_size  # 1164, 874
+SEG_W, SEG_H = 512, 384  # judge input size (segnet_model_input_size)
 UNSHARP_DEFAULT = 0.27
 _row = torch.tensor([1., 8., 28., 56., 70., 56., 28., 8., 1.])
 
@@ -356,14 +357,39 @@ def _frames_array(mkv):
     return np.stack(frames)  # (N,h,w,3) uint8
 
 
+def _rgb_to_yuv6_grad(rgb_chw):
+    """Differentiable copy of frame_utils.rgb_to_yuv6 (the official one is
+    @torch.no_grad(), which silently detaches the sidechannel gradient graph).
+    Same math: full-range Y, BT.601 limited U/V, 2x2 subsample, y00/y10/y01/y11."""
+    H, W = rgb_chw.shape[-2], rgb_chw.shape[-1]
+    rgb = rgb_chw[..., :, :2 * (H // 2), :2 * (W // 2)]
+    R, G, B = rgb[:, 0], rgb[:, 1], rgb[:, 2]
+    Y = (R * 0.299 + G * 0.587 + B * 0.114).clamp(0.0, 255.0)
+    U = ((B - Y) / 1.772 + 128.0).clamp(0.0, 255.0)
+    V = ((R - Y) / 1.402 + 128.0).clamp(0.0, 255.0)
+    U_sub = (U[..., 0::2, 0::2] + U[..., 1::2, 0::2] +
+             U[..., 0::2, 1::2] + U[..., 1::2, 1::2]) * 0.25
+    V_sub = (V[..., 0::2, 0::2] + V[..., 1::2, 0::2] +
+             V[..., 0::2, 1::2] + V[..., 1::2, 1::2]) * 0.25
+    return torch.stack([Y[..., 0::2, 0::2], Y[..., 1::2, 0::2],
+                        Y[..., 0::2, 1::2], Y[..., 1::2, 1::2], U_sub, V_sub], dim=-3)
+
+
+def _pose_preprocess_grad(x):
+    """x: (b,2,3,H,W) -> (b,12,384,512) matching PoseNet.preprocess_input."""
+    b, t, c, h, w = x.shape
+    y = F.interpolate(x.reshape(b * t, c, h, w), size=(SEG_H, SEG_W), mode="bilinear")
+    y = _rgb_to_yuv6_grad(y)
+    return y.reshape(b, t * y.shape[1], y.shape[-2], y.shape[-1])
+
+
 def _pose_forward(net, frames_u8_nhwc_device_float, idx_pairs, gt_pose, device):
     """frames: (2B,3,h,w) float already affine/shift applied. Returns pose MSE."""
     x = F.interpolate(frames_u8_nhwc_device_float, size=(TARGET_H, TARGET_W),
                       mode="bicubic", align_corners=False)
     b = len(idx_pairs)
-    x = x.view(b, 2, 3, TARGET_H, TARGET_W).permute(0, 1, 3, 4, 2).contiguous()  # B t h w c
-    pose_in, _ = net.preprocess_input(x)
-    pose = net.posenet(pose_in)["pose"][..., :6]
+    x = x.view(b, 2, 3, TARGET_H, TARGET_W)
+    pose = net.posenet(_pose_preprocess_grad(x))["pose"][..., :6]
     gt = torch.as_tensor(gt_pose[idx_pairs], device=device)
     return (pose - gt).pow(2).mean()
 
